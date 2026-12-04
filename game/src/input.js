@@ -1,65 +1,77 @@
-// STARFALL CHARTER — input.js
-// Keyboard + mouse state. The game reads this object each fixed tick; the
-// module only records key transitions, it never touches game state.
-
-export const keys = {}; // code -> boolean (held)
-export const pressed = {}; // code -> boolean (pressed this tick, consumed by main)
-export const mouse = { x: 0, y: 0, down: false, clicked: false };
-
-const CODE_ALIASES = {
-  KeyW: 'up', ArrowUp: 'up',
-  KeyS: 'down', ArrowDown: 'down',
-  KeyA: 'left', ArrowLeft: 'left',
-  KeyD: 'right', ArrowRight: 'right',
-};
-
-export function initInput(canvas) {
-  window.addEventListener('keydown', (e) => {
-    if (e.code === 'Tab') e.preventDefault();
-    if (e.code === 'Space') e.preventDefault();
-    if (!e.repeat) pressed[e.code] = true;
-    keys[e.code] = true;
-    const alias = CODE_ALIASES[e.code];
-    if (alias) keys[alias] = true;
-  });
-  window.addEventListener('keyup', (e) => {
-    keys[e.code] = false;
-    const alias = CODE_ALIASES[e.code];
-    if (alias) keys[alias] = false;
-  });
-  window.addEventListener('blur', () => {
-    for (const k of Object.keys(keys)) keys[k] = false;
-  });
-  canvas.addEventListener('mousemove', (e) => {
-    const r = canvas.getBoundingClientRect();
-    mouse.x = ((e.clientX - r.left) / r.width) * canvas.width;
-    mouse.y = ((e.clientY - r.top) / r.height) * canvas.height;
-  });
-  canvas.addEventListener('mousedown', (e) => {
-    mouse.down = true;
-    mouse.clicked = true;
-    const r = canvas.getBoundingClientRect();
-    mouse.x = ((e.clientX - r.left) / r.width) * canvas.width;
-    mouse.y = ((e.clientY - r.top) / r.height) * canvas.height;
-    e.preventDefault();
-  });
-  window.addEventListener('mouseup', () => { mouse.down = false; });
-}
-
-// Poll the movement intent for this tick.
-export function moveInput() {
+// Keyboard + mouse input. Keys are tracked as a live set; the game reads
+// them once per tick. Also tracks one-shot presses (scan, board, pause,
+// chart, restart, class select) so a single keydown fires once.
+export function makeInput() {
   return {
-    thrust: !!(keys.up || keys.KeyW),
-    reverse: !!(keys.down || keys.KeyS),
-    left: !!(keys.left || keys.KeyA),
-    right: !!(keys.right || keys.KeyD),
-    scan: !!keys.KeyE,
-    mine: !!keys.Space,
+    up: false,
+    down: false,
+    left: false,
+    right: false,
+    thrust: false,
+    mouseX: 0,
+    mouseY: 0,
+    mouseDown: false,
+    pressed: {}, // one-shot keys consumed by the game loop
   };
 }
 
-// Consume one-shot presses (called at the end of each tick).
-export function consumePressed() {
-  for (const k of Object.keys(pressed)) pressed[k] = false;
-  mouse.clicked = false;
+const KEYMAP = {
+  KeyW: 'up',
+  ArrowUp: 'up',
+  KeyS: 'down',
+  ArrowDown: 'down',
+  KeyA: 'left',
+  ArrowLeft: 'left',
+  KeyD: 'right',
+  ArrowRight: 'right',
+  Space: 'thrust',
+};
+
+export function bindInput(input, target) {
+  const down = (e) => {
+    const mapped = KEYMAP[e.code];
+    if (mapped) {
+      input[mapped] = true;
+      e.preventDefault();
+    }
+    // One-shot actions.
+    if (['KeyE', 'Tab', 'KeyP', 'KeyM', 'KeyR', 'Enter'].includes(e.code)) {
+      input.pressed[e.code] = true;
+      e.preventDefault();
+    }
+    if (e.code.startsWith('Digit')) input.pressed[e.code] = true;
+  };
+  const up = (e) => {
+    const mapped = KEYMAP[e.code];
+    if (mapped) input[mapped] = false;
+  };
+  const mouse = (e) => {
+    const rect = target.getBoundingClientRect();
+    input.mouseX = ((e.clientX - rect.left) / rect.width) * 1280;
+    input.mouseY = ((e.clientY - rect.top) / rect.height) * 480;
+  };
+  target.addEventListener('keydown', down);
+  target.addEventListener('keyup', up);
+  target.addEventListener('mousemove', mouse);
+  target.addEventListener('mousedown', (e) => {
+    mouse(e);
+    input.mouseDown = true;
+  });
+  target.addEventListener('mouseup', () => {
+    input.mouseDown = false;
+  });
+  return () => {
+    target.removeEventListener('keydown', down);
+    target.removeEventListener('keyup', up);
+    target.removeEventListener('mousemove', mouse);
+  };
+}
+
+// Consume a one-shot press if it fired since the last tick.
+export function takePress(input, code) {
+  if (input.pressed[code]) {
+    delete input.pressed[code];
+    return true;
+  }
+  return false;
 }

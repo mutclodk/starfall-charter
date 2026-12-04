@@ -1,7 +1,6 @@
-// STARFALL CHARTER — rng.js
-// Deterministic seeded RNG (mulberry32). Gameplay state never uses
-// Math.random or Date.now, so a fixed seed replays the same sector.
-
+// Seeded RNG for STARFALL CHARTER: every random choice in map layout and
+// event scheduling comes from a mulberry32 stream with a fixed seed, so the
+// sector is identical on every load. No Date.now / Math.random in game state.
 export function mulberry32(seed) {
   let a = seed >>> 0;
   return function next() {
@@ -13,38 +12,29 @@ export function mulberry32(seed) {
   };
 }
 
-export class RNG {
-  constructor(seed) {
-    this.next = mulberry32(seed);
-  }
-  // float in [0, 1)
-  float() {
-    return this.next();
-  }
-  // float in [min, max)
-  range(min, max) {
-    return min + this.next() * (max - min);
-  }
-  // integer in [0, n)
-  int(n) {
-    return Math.floor(this.next() * n);
-  }
-  // integer in [min, max]
-  intRange(min, max) {
-    return min + Math.floor(this.next() * (max - min + 1));
-  }
-  pick(arr) {
-    return arr[this.int(arr.length)];
-  }
-  // Fisher-Yates shuffle, returns a new array
-  shuffle(arr) {
-    const out = arr.slice();
-    for (let i = out.length - 1; i > 0; i--) {
-      const j = this.int(i + 1);
-      const tmp = out[i];
-      out[i] = out[j];
-      out[j] = tmp;
-    }
-    return out;
-  }
+export function makeRng(seed) {
+  const next = mulberry32(seed);
+  return {
+    next,
+    range(min, max) {
+      return min + next() * (max - min);
+    },
+    int(min, max) {
+      return Math.floor(min + next() * (max - min + 1));
+    },
+    pick(list) {
+      return list[Math.floor(next() * list.length)];
+    },
+    // Deterministic shuffle (Fisher-Yates on the seeded stream).
+    shuffle(list) {
+      const out = list.slice();
+      for (let i = out.length - 1; i > 0; i--) {
+        const j = Math.floor(next() * (i + 1));
+        const t = out[i];
+        out[i] = out[j];
+        out[j] = t;
+      }
+      return out;
+    },
+  };
 }

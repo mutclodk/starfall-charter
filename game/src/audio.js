@@ -1,72 +1,53 @@
-// STARFALL CHARTER — audio.js
-// WebAudio synth blips only — no audio assets, no network. Everything is
-// guarded: audio starts on the first user gesture and every call is safe
-// before the context exists.
+// WebAudio synth blips, fully guarded: if AudioContext is unavailable or
+// the tab is muted, every call is a silent no-op. No audio assets.
+export function makeAudio() {
+  return { ctx: null, enabled: true };
+}
 
-let ctx = null;
-let master = null;
-let enabled = true;
-
-export function initAudio() {
-  if (ctx) {
-    if (ctx.state === 'suspended') ctx.resume();
-    return;
-  }
+function ensureCtx(audio) {
+  if (audio.ctx) return audio.ctx;
   try {
     const AC = window.AudioContext || window.webkitAudioContext;
-    if (!AC) return;
-    ctx = new AC();
-    master = ctx.createGain();
-    master.gain.value = 0.16;
-    master.connect(ctx.destination);
-  } catch (err) {
-    ctx = null;
+    if (!AC) return null;
+    audio.ctx = new AC();
+    return audio.ctx;
+  } catch {
+    return null;
   }
 }
 
-export function setAudioEnabled(v) {
-  enabled = !!v;
-}
-
-export function audioOn() {
-  return enabled && !!ctx;
-}
-
-function tone(freq, dur, type, vol, slideTo) {
-  if (!ctx || !enabled) return;
+export function blip(audio, freq, dur, type, gain) {
+  if (!audio.enabled) return;
+  const ctx = ensureCtx(audio);
+  if (!ctx) return;
   try {
-    const t = ctx.currentTime;
+    if (ctx.state === 'suspended') void ctx.resume();
     const osc = ctx.createOscillator();
     const g = ctx.createGain();
     osc.type = type || 'sine';
-    osc.frequency.setValueAtTime(freq, t);
-    if (slideTo) osc.frequency.exponentialRampToValueAtTime(Math.max(20, slideTo), t + dur);
-    g.gain.setValueAtTime(vol || 0.5, t);
-    g.gain.exponentialRampToValueAtTime(0.001, t + dur);
+    osc.frequency.value = freq;
+    g.gain.setValueAtTime(gain || 0.05, ctx.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + dur);
     osc.connect(g);
-    g.connect(master);
-    osc.start(t);
-    osc.stop(t + dur + 0.02);
-  } catch (err) { /* audio is cosmetic; never break the game */ }
+    g.connect(ctx.destination);
+    osc.start();
+    osc.stop(ctx.currentTime + dur);
+  } catch {
+    // Audio must never break the game.
+  }
 }
 
-export const sfx = {
-  thrust() { tone(90, 0.08, 'sawtooth', 0.12, 140); },
-  scanTick() { tone(880, 0.06, 'sine', 0.25); },
-  scanDone() { tone(660, 0.12, 'sine', 0.4, 990); tone(990, 0.18, 'sine', 0.3, 1320); },
-  mine() { tone(220, 0.07, 'square', 0.18, 330); },
-  pickup() { tone(520, 0.1, 'triangle', 0.35, 780); },
-  hit() { tone(140, 0.2, 'sawtooth', 0.5, 60); },
-  alarm() { tone(440, 0.16, 'square', 0.3, 440); tone(330, 0.16, 'square', 0.3, 330); },
-  contract() { tone(523, 0.1, 'triangle', 0.35); tone(784, 0.16, 'triangle', 0.3); },
-  win() {
-    [523, 659, 784, 1047].forEach((f, i) => {
-      setTimeout(() => tone(f, 0.25, 'triangle', 0.35), i * 140);
-    });
-  },
-  lose() {
-    [392, 311, 233].forEach((f, i) => {
-      setTimeout(() => tone(f, 0.3, 'sawtooth', 0.25), i * 180);
-    });
-  },
-};
+export function sfx(audio, name) {
+  if (name === 'scan') blip(audio, 880, 0.12, 'sine', 0.04);
+  else if (name === 'found') {
+    blip(audio, 660, 0.1, 'sine', 0.05);
+    blip(audio, 990, 0.16, 'sine', 0.05);
+  } else if (name === 'mine') blip(audio, 220, 0.08, 'square', 0.03);
+  else if (name === 'hit') blip(audio, 110, 0.2, 'sawtooth', 0.06);
+  else if (name === 'coin') blip(audio, 1320, 0.1, 'triangle', 0.05);
+  else if (name === 'flare') blip(audio, 440, 0.3, 'sawtooth', 0.05);
+  else if (name === 'win') {
+    blip(audio, 523, 0.14, 'triangle', 0.05);
+    blip(audio, 784, 0.2, 'triangle', 0.05);
+  }
+}

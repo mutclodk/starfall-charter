@@ -1,351 +1,437 @@
-// STARFALL CHARTER — main.js
-// Game loop, state machine (menu / play / pause / board / end) and all
-// per-tick rules: scanning, mining, refuel, collisions, solar flares, the
-// pirate raider, contracts and win/fail. Fixed 1/60 s steps only — the
-// simulation never reads the wall clock, so it is fully deterministic.
-
-import { SEED, WORLD_W, WORLD_H, CANVAS_W, CANVAS_H, TUNE, SHIP_CLASSES } from './config.js';
-import { RNG } from './rng.js';
-import { generateWorld, nearestPlanet, nearestSite, dist } from './world.js';
-import { createShip, updateShip, damageShip, addCargo, cargoFree } from './ship.js';
-import { keys, pressed, mouse, initInput, moveInput, consumePressed } from './input.js';
+// STARFALL CHARTER — game loop, states, interactions, hazards.
+// Fixed 60 Hz simulation; rendering reads the same state every frame.
+// Deterministic: map + flare schedule come from the seeded RNG (seed
+// 20261204); gameplay never calls Date.now or Math.random.
+import { SEED, WORLD_W, WORLD_H, VIEW_W, VIEW_H, SHIP_CLASSES, RAIDER_NAME, FLARE_WARNING_SEC } from './config.js';
+import { makeRng } from './rng.js';
+import { buildWorld, nearestSite, nearestPlanet } from './world.js';
+import { makeShip, stepShip, damageHull, refuel, cargoFree } from './ship.js';
+import { makeInput, bindInput, takePress } from './input.js';
+import { makeLog, logAdd, logTick } from './log.js';
+import { makeAudio, sfx, blip } from './audio.js';
+import { makeMissions, acceptContract, tickMissions, tryDeliver, checkWinLose } from './missions.js';
 import { render } from './render.js';
-import { initAudio, sfx } from './audio.js';
-import { Log } from './log.js';
-import { generateContracts, updateContracts, acceptContract, checkEnd, createPirate, updatePirate, pirateContact } from './missions.js';
 import { applyShot } from './shots.js';
 
-const DT = 1 / 60;
+const SCAN_RANGE = 190;
+const MINE_RANGE = 180;
+const SURVEY_RANGE = 60; // beyond planet surface
 
-function createGame(classIndex) {
-  const rng = new RNG(SEED);
-  const world = generateWorld(rng);
-  const home = world.planets[0];
-  const ship = createShip(classIndex, home.x + home.radius + 260, home.y - 60);
-  const contracts = generateContracts(rng, world.planets);
+const SCAN_YIELD = {
+  anomaly: { DATA: 60, XENOCRYSTAL: 10 },
+  wreck: { TITANIUM: 40, DATA: 40 },
+  belt: { 'HELIUM-3': 30 },
+  station: { XENOCRYSTAL: 25, DATA: 30 },
+  outpost: {},
+};
+
+function giveCargo(ship, res, amount) {
+  const free = cargoFree(ship);
+  const add = Math.min(amount, free);
+  if (add > 0) ship.cargo[res] += add;
+  return add;
+}
+
+export function createGame(canvas) {
+  const rng = makeRng(SEED);
+  const world = buildWorld(SEED);
+  const input = makeInput();
+  bindInput(input, window);
+
+  // Precomputed flare schedule (deterministic, from the seeded stream).
+  const flareTimes = [];
+  let t = 45;
+  for (let i = 0; i < 8; i++) {
+    flareTimes.push(t);
+    t += rng.range(55, 95);
+  }
+
   const game = {
-    state: 'menu',
-    tick: 0,
     world,
-    ship,
-    contracts,
-    contractsDone: 0,
-    pirate: createPirate(world),
-    log: new Log(9),
-    banner: null,
-    flare: null,
-    flareCount: 0,
-    menuClass: classIndex || 0,
-    nearestPlanet: null,
-    nearestSite: null,
-    scanning: null,
-    mining: null,
-    endState: null,
-    frozen: false,
-    chartBig: false,
+    worldW: WORLD_W,
+    worldH: WORLD_H,
+    ship: makeShip(SHIP_CLASSES[0], world.planets[0].x + 260, world.planets[0].y + 120),
+    missions: makeMissions(),
+    log: makeLog(),
+    audio: makeAudio(),
+    input,
+    state: 'menu',
+    cam: { x: 0, y: 0 },
+    time: 0,
+    flare: { active: false, warning: 0, nextIndex: 0, times: flareTimes, duration: 0 },
+    raider: {
+      x: world.planets[5].x + 400,
+      y: world.planets[5].y - 300,
+      vx: 0,
+      vy: 0,
+      angle: 0,
+      dist: 9999,
+      cooldown: 0,
+    },
+    minedTotal: { 'HELIUM-3': 0, TITANIUM: 0, XENOCRYSTAL: 0, DATA: 0 },
+    delivered: {},
+    surveyedByKind: {},
+    headline: null,
+    miningBeam: null,
+    selectedClass: 0,
+    stats: { distanceFlown: 0 },
+    nearest: null,
+    canvas,
   };
-  game.log.add('Charter accepted. Survey all 12 worlds of the Veil Reach.', 0);
-  game.log.add('Home: Meridian Prime. Fly close and hold E to survey.', 0);
+  game.cam.x = Math.max(0, Math.min(WORLD_W - VIEW_W, game.ship.x - VIEW_W / 2));
+  game.cam.y = Math.max(0, Math.min(WORLD_H - VIEW_H, game.ship.y - VIEW_H / 2));
+  logAdd(game.log, 'Charter opened — survey the Veil Reach.', 'INFO');
+  logAdd(game.log, 'Meridian Prime is home. Find 11 more worlds.', 'INFO');
   return game;
 }
 
-const canvas = document.getElementById('game');
-const ctx = canvas.getContext('2d');
-canvas.width = CANVAS_W;
-canvas.height = CANVAS_H;
+function setHeadline(game, text, sub, color) {
+  game.headline = { text, sub: sub || '', color: color || '#ffc857', until: game.time + 3 };
+}
 
-let game = createGame(0);
-initInput(canvas);
-
-// ?shot=cover|orbit|scan|end — deterministic staged screenshot state.
-const params = new URLSearchParams(window.location.search);
-const shot = params.get('shot');
-if (shot) applyShot(game, shot);
-
-// --- Scanning / mining / refuel --------------------------------------------
-function updateSurvey(game, dt) {
+function completeScan(game, site) {
   const ship = game.ship;
-  const input = moveInput();
-  const np = nearestPlanet(game.world, ship.x, ship.y);
-  const ns = nearestSite(game.world, ship.x, ship.y);
-  game.nearestPlanet = np;
-  game.nearestSite = ns;
-  game.scanning = null;
-  game.mining = null;
-
-  // Outpost: hold E to refuel + repair.
-  if (ns.site && ns.site.kind === 'outpost' && ns.gap < 150 && input.scan) {
-    const before = ship.fuel;
-    ship.fuel = Math.min(ship.fuelMax, ship.fuel + TUNE.refuelRate * dt);
-    if (ship.hull < ship.hullMax && ship.credits >= TUNE.repairCostPerHull) {
-      const want = Math.min(TUNE.repairRate * dt, ship.hullMax - ship.hull);
-      const cost = want * TUNE.repairCostPerHull;
-      if (ship.credits >= cost) {
-        ship.hull += want;
-        ship.credits -= cost;
-      }
+  site.surveyed = true;
+  game.missions.sitesSurveyed++;
+  game.surveyedByKind[site.kind] = (game.surveyedByKind[site.kind] || 0) + 1;
+  if (site.kind === 'outpost') {
+    const cost = refuel(ship);
+    logAdd(game.log, `Docked: ${site.name} — refuelled${cost ? ` for ${cost} CR` : ''}.`, 'FOUND');
+    setHeadline(game, `DOCKED — ${site.name.toUpperCase()}`, 'Fuel topped up · Cargo holds open', '#7fe0a8');
+  } else {
+    const yields = SCAN_YIELD[site.kind] || {};
+    const parts = [];
+    for (const [res, amt] of Object.entries(yields)) {
+      const got = giveCargo(ship, res, amt);
+      if (got > 0) parts.push(`+${got} ${res}`);
     }
-    if (Math.floor(ship.fuel) !== Math.floor(before)) sfx.pickup();
-    game.banner = { text: `REFUELING AT ${ns.site.name.toUpperCase()} — FUEL ${Math.round(ship.fuel)}`, ticks: 30, color: '#7dffa8' };
+    logAdd(game.log, `Surveyed: ${site.name} — ${parts.join(' · ') || 'nothing left'}.`, 'FOUND');
+    setHeadline(game, `SURVEYED — ${site.name.toUpperCase()}`, parts.join(' · '), '#7fe0a8');
+  }
+  sfx(game.audio, 'found');
+  ship.scanTarget = null;
+  ship.scanProgress = 0;
+}
+
+function surveyPlanet(game, planet) {
+  planet.surveyed = true;
+  game.missions.planetsSurveyed++;
+  giveCargo(game.ship, 'HELIUM-3', 40);
+  giveCargo(game.ship, 'DATA', 20);
+  logAdd(game.log, `Surveyed: ${planet.name} — +40 HELIUM-3 · +20 DATA.`, 'FOUND');
+  setHeadline(game, `WORLD CHARTED — ${planet.name.toUpperCase()}`, `${game.missions.planetsSurveyed}/12 planets surveyed`, '#7fe0a8');
+  sfx(game.audio, 'found');
+}
+
+function mineTick(game, dt) {
+  const ship = game.ship;
+  // Nearest mineable rock or belt site.
+  let target = null;
+  let targetRes = 'TITANIUM';
+  let best = MINE_RANGE;
+  for (const a of game.world.asteroids) {
+    const d = Math.hypot(a.x - ship.x, a.y - ship.y);
+    if (d < best) {
+      best = d;
+      target = a;
+      targetRes = 'TITANIUM';
+    }
+  }
+  for (const s of game.world.sites) {
+    if (s.kind !== 'belt') continue;
+    const d = Math.hypot(s.x - ship.x, s.y - ship.y);
+    if (d < best) {
+      best = d;
+      target = s;
+      targetRes = 'HELIUM-3';
+    }
+  }
+  if (!target) {
+    ship.mining = false;
+    game.miningBeam = null;
     return;
   }
-
-  // Survey a planet or a site: hold E in range.
-  let target = null;
-  if (np.planet && !np.planet.surveyed && np.gap < TUNE.scanRangePlanet) {
-    target = { kind: 'planet', ref: np.planet, label: np.planet.name };
-  } else if (ns.site && !ns.site.surveyed && ns.gap < TUNE.scanRangeSite) {
-    target = { kind: 'site', ref: ns.site, label: ns.site.name };
+  ship.mining = true;
+  game.miningBeam = { x: target.x, y: target.y, until: game.time + 0.12 };
+  const rate = targetRes === 'TITANIUM' ? 14 : 10;
+  const got = giveCargo(ship, targetRes, rate * dt);
+  game.minedTotal[targetRes] += got;
+  if (Math.floor(game.time * 4) !== Math.floor((game.time - dt) * 4)) {
+    blip(game.audio, 200, 0.05, 'square', 0.02);
   }
-  if (target && input.scan) {
-    const scanRate = SHIP_CLASSES[ship.classIndex].name === 'Surveyor' ? 1.67 : 1;
-    if (!ship.scanTarget || ship.scanTarget.ref !== target.ref) {
-      ship.scanTarget = target;
+}
+
+function tickHazards(game, dt) {
+  const ship = game.ship;
+  // Asteroid impacts.
+  for (const a of game.world.asteroids) {
+    const d = Math.hypot(a.x - ship.x, a.y - ship.y);
+    if (d < a.r + 14) {
+      const hit = damageHull(ship, 8, 'asteroid');
+      if (hit) {
+        logAdd(game.log, `Hull hit — asteroid impact, -8 HULL.`, 'HIT');
+        setHeadline(game, 'HULL HIT — ASTEROID', 'Steer clear of the rocks', '#ff5d5d');
+        sfx(game.audio, 'hit');
+        ship.vx = -ship.vx * 0.4;
+        ship.vy = -ship.vy * 0.4;
+      }
+    }
+    a.rot += a.spin;
+  }
+  // Mines.
+  for (const m of game.world.mines) {
+    if (!m.armed) continue;
+    const d = Math.hypot(m.x - ship.x, m.y - ship.y);
+    if (d < 30) {
+      m.armed = false;
+      const hit = damageHull(ship, 15, 'mine');
+      if (hit) {
+        logAdd(game.log, `Mine detonation — -15 HULL.`, 'HIT');
+        setHeadline(game, 'MINE HIT', 'Drifting mines — watch the red spikes', '#ff5d5d');
+        sfx(game.audio, 'hit');
+      }
+    }
+  }
+  // Solar flares on the precomputed schedule.
+  const f = game.flare;
+  if (!f.active && f.warning <= 0 && f.nextIndex < f.times.length && game.time >= f.times[f.nextIndex] - FLARE_WARNING_SEC) {
+    f.warning = FLARE_WARNING_SEC;
+    logAdd(game.log, `Solar flare inbound — shelter near a planet!`, 'WARN');
+    sfx(game.audio, 'flare');
+  }
+  if (f.warning > 0) {
+    f.warning -= dt;
+    if (f.warning <= 0) {
+      f.active = true;
+      f.duration = 6;
+      setHeadline(game, 'SOLAR FLARE', 'Hull taking damage — shelter near a planet', '#ff5d5d');
+    }
+  } else if (f.active) {
+    f.duration -= dt;
+    const near = nearestPlanet(game.world, ship.x, ship.y);
+    if (near.dist > 320) {
+      ship.hull = Math.max(0, ship.hull - 6 * dt);
+    }
+    if (f.duration <= 0) {
+      f.active = false;
+      f.nextIndex++;
+      logAdd(game.log, 'Flare passed — the Reach is quiet again.', 'INFO');
+    }
+  }
+  // Raider: prowls on a slow deterministic circuit, chases inside 700 m.
+  const r = game.raider;
+  const dx = ship.x - r.x;
+  const dy = ship.y - r.y;
+  const dist = Math.hypot(dx, dy);
+  r.dist = dist;
+  if (r.cooldown > 0) r.cooldown -= dt;
+  if (dist < 700) {
+    const sp = 250;
+    r.vx += (dx / dist) * sp * dt * 2;
+    r.vy += (dy / dist) * sp * dt * 2;
+    r.angle = Math.atan2(dy, dx);
+    if (dist < 34 && r.cooldown <= 0) {
+      const hit = damageHull(ship, 12, 'raider');
+      if (hit) {
+        r.cooldown = 1.5;
+        logAdd(game.log, `${RAIDER_NAME} rammed us — -12 HULL.`, 'HIT');
+        setHeadline(game, `${RAIDER_NAME} ATTACKS`, 'Pirate raider on our tail', '#ff5d5d');
+        sfx(game.audio, 'hit');
+      }
+    }
+  } else {
+    // Slow patrol loop around the sector centre.
+    const cx = WORLD_W / 2;
+    const cy = WORLD_H / 2;
+    const pa = Math.atan2(r.y - cy, r.x - cx) + 0.12 * dt;
+    const pr = Math.hypot(r.x - cx, r.y - cy);
+    r.x = cx + Math.cos(pa) * pr;
+    r.y = cy + Math.sin(pa) * pr;
+    r.angle = pa + Math.PI / 2;
+  }
+  const rs = Math.hypot(r.vx, r.vy);
+  if (rs > 260) {
+    r.vx = (r.vx / rs) * 260;
+    r.vy = (r.vy / rs) * 260;
+  }
+  r.x += r.vx * dt;
+  r.y += r.vy * dt;
+  r.vx *= 0.99;
+  r.vy *= 0.99;
+}
+
+function tickPlay(game, dt) {
+  const ship = game.ship;
+  const input = game.input;
+  const prevX = ship.x;
+  const prevY = ship.y;
+  const events = stepShip(ship, input, dt);
+  game.stats.distanceFlown += Math.hypot(ship.x - prevX, ship.y - prevY);
+
+  // Scan (E near a site) and mine (SPACE near rock/belt).
+  const near = nearestSite(game.world, ship.x, ship.y);
+  game.nearest = near;
+  if (takePress(input, 'KeyE') && near.site && near.dist < SCAN_RANGE + 40) {
+    if (near.site.kind === 'outpost') {
+      completeScan(game, near.site);
+    } else if (!near.site.surveyed) {
+      ship.scanTarget = near.site;
+      ship.scanProgress = 0;
+      sfx(game.audio, 'scan');
+    }
+  }
+  if (ship.scanTarget) {
+    const d = Math.hypot(ship.scanTarget.x - ship.x, ship.scanTarget.y - ship.y);
+    if (d > SCAN_RANGE + 60 || ship.scanTarget.surveyed) {
+      ship.scanTarget = null;
+      ship.scanProgress = 0;
+    } else {
+      ship.scanProgress += dt / 2.2;
+      if (ship.scanProgress >= 1) completeScan(game, ship.scanTarget);
+    }
+  }
+  if (input.thrust || input.up || input.down) {
+    // Mining is SPACE, not thrust — handled below.
+  }
+  if (input.pressed.Space) {
+    delete input.pressed.Space;
+    if (ship.scanTarget) {
+      // SPACE cancels a scan and mines instead.
+      ship.scanTarget = null;
       ship.scanProgress = 0;
     }
-    ship.scanProgress += (dt / TUNE.scanTime) * scanRate;
-    game.scanning = { tx: target.ref.x, ty: target.ref.y, label: target.label };
-    if (Math.floor(game.tick / 20) !== Math.floor((game.tick - 1) / 20)) sfx.scanTick();
-    if (ship.scanProgress >= 1) completeSurvey(game, target);
-  } else {
-    ship.scanTarget = null;
-    ship.scanProgress = 0;
+    mineTick(game, dt);
+  } else if (ship.mining) {
+    mineTick(game, dt);
   }
 
-  // Mine a belt / wreck / station / anomaly: hold SPACE in range.
-  if (input.mine && ns.site && ns.site.kind !== 'outpost' && ns.site.remaining > 0 && ns.gap < TUNE.mineRange) {
-    const rate = SHIP_CLASSES[ship.classIndex].name === 'Prospector' ? TUNE.mineRate * 1.5 : TUNE.mineRate;
-    const want = rate * dt;
-    const take = Math.min(want, ns.site.remaining, cargoFree(ship));
-    if (take > 0) {
-      addCargo(ship, ns.site.resource, take);
-      ns.site.remaining -= take;
-      game.mining = { tx: ns.site.x, ty: ns.site.y, label: ns.site.name, remaining: Math.round(ns.site.remaining) };
-      if (Math.floor(game.tick / 15) !== Math.floor((game.tick - 1) / 15)) sfx.mine();
-      if (ns.site.remaining <= 0) {
-        game.log.add(`Depleted: ${ns.site.name} — ${ns.site.resource} exhausted`, game.tick);
-        game.banner = { text: `${ns.site.name.toUpperCase()} DEPLETED`, ticks: 120, color: '#ffd94a' };
-      }
-    } else if (cargoFree(ship) <= 0) {
-      game.banner = { text: 'CARGO FULL — SELL AT AN OUTPOST CONTRACT', ticks: 30, color: '#ff9a3a' };
-    }
-  }
-}
-
-function completeSurvey(game, target) {
-  const ship = game.ship;
-  ship.scanProgress = 0;
-  ship.scanTarget = null;
-  sfx.scanDone();
-  if (target.kind === 'planet') {
-    target.ref.surveyed = true;
-    addCargo(ship, 'DATA', 60);
-    ship.credits += 100;
-    game.log.add(`Surveyed: ${target.ref.name} — +60 DATA, +100 CR`, game.tick);
-    game.banner = { text: `WORLD SURVEYED: ${target.ref.name.toUpperCase()}`, ticks: 150, color: '#7dffa8' };
-  } else {
-    const s = target.ref;
-    s.surveyed = true;
-    if (s.kind === 'outpost') {
-      ship.credits += 40;
-      game.log.add(`Charted: ${s.name} — outpost logged, +40 CR`, game.tick);
-    } else {
-      const gained = addCargo(ship, s.resource, s.baseYield);
-      game.log.add(`Found: ${s.name} — +${gained} ${s.resource}`, game.tick);
-    }
-    game.banner = { text: `SITE SURVEYED: ${s.name.toUpperCase()}`, ticks: 150, color: '#7dffa8' };
-  }
-}
-
-// --- Hazards -----------------------------------------------------------------
-function updateHazards(game, dt) {
-  const ship = game.ship;
-  const world = game.world;
-
-  // Asteroid drift + collision.
-  for (const a of world.asteroids) {
-    a.x += a.vx * dt;
-    a.y += a.vy * dt;
-    a.rot += a.spin * dt;
-    if (a.x < 40 || a.x > WORLD_W - 40) a.vx *= -1;
-    if (a.y < 40 || a.y > WORLD_H - 40) a.vy *= -1;
-    const d = dist(ship.x, ship.y, a.x, a.y);
-    if (d < a.r + 14) {
-      if (damageShip(ship, TUNE.asteroidDamage, game)) {
-        sfx.hit();
-        game.log.add(`Asteroid strike — -${TUNE.asteroidDamage} HULL`, game.tick);
-        // Bounce the ship off the rock.
-        const push = 160;
-        const nx = (ship.x - a.x) / (d || 1);
-        const ny = (ship.y - a.y) / (d || 1);
-        ship.vx += nx * push;
-        ship.vy += ny * push;
-      }
+  // Planet survey + delivery on proximity.
+  const np = nearestPlanet(game.world, ship.x, ship.y);
+  if (np.dist < SURVEY_RANGE && !np.planet.surveyed) surveyPlanet(game, np.planet);
+  if (np.dist < 120) {
+    const took = tryDeliver(game.missions, game, np.planet.index);
+    for (const t of took) {
+      logAdd(game.log, `Delivered ${t.amount} ${t.contract.res} to ${np.planet.name}.`, 'FOUND');
     }
   }
 
-  // Mines.
-  for (const m of world.mines) {
-    if (!m.armed) continue;
-    const d = dist(ship.x, ship.y, m.x, m.y);
-    if (d < m.r + 16) {
-      m.armed = false;
-      damageShip(ship, TUNE.mineDamage, game);
-      sfx.hit();
-      game.log.add(`Mine detonation — -${TUNE.mineDamage} HULL`, game.tick);
-      game.banner = { text: `MINE HIT -${TUNE.mineDamage} HULL`, ticks: 120, color: '#ff5a4a' };
-    }
-  }
+  tickHazards(game, dt);
 
-  // Solar flares: deterministic schedule, one per 2400 ticks.
-  if (game.tick % TUNE.flareEveryTicks === 0 && game.tick > 0 && !game.flare) {
-    const planet = world.planets[game.flareCount % world.planets.length];
-    game.flareCount += 1;
-    game.flare = { active: false, warnTicks: TUNE.flareWarnTicks, planetName: planet.name, x: planet.x, y: planet.y, r: 700 };
-    sfx.alarm();
+  // Contract completions + win/lose.
+  const done = tickMissions(game.missions, game);
+  for (const c of done) {
+    logAdd(game.log, `Contract #${c.id} complete — +${c.reward} CR.`, 'FOUND');
+    setHeadline(game, 'CONTRACT COMPLETE', `${c.title} — +${c.reward} CR`, '#7fe0a8');
+    sfx(game.audio, 'coin');
   }
-  if (game.flare) {
-    const f = game.flare;
-    if (f.warnTicks > 0) {
-      f.warnTicks -= 1;
-      if (f.warnTicks === 0) {
-        f.active = true;
-        f.ticksLeft = TUNE.flareDurationTicks;
-        game.log.add(`SOLAR FLARE at ${f.planetName} — get clear!`, game.tick);
-      }
-    } else if (f.active) {
-      f.ticksLeft -= 1;
-      if (dist(ship.x, ship.y, f.x, f.y) < f.r) {
-        ship.hull = Math.max(0, ship.hull - (TUNE.flareDamage * dt));
-        if (Math.floor(game.tick / 30) !== Math.floor((game.tick - 1) / 30)) sfx.hit();
-      }
-      if (f.ticksLeft <= 0) game.flare = null;
-    }
-  }
-
-  // Pirate raider.
-  const pd = updatePirate(game.pirate, ship, dt, game.tick);
-  if (pd < 30) pirateContact(game);
-}
-
-// --- Tick ----------------------------------------------------------------------
-function tick() {
-  game.tick += 1;
-  if (game.banner && game.banner.ticks > 0 && game.banner.ticks < 900000) game.banner.ticks -= 1;
-
-  if (game.state === 'menu') {
-    handleMenuKeys();
-    return;
-  }
-  if (game.state === 'pause') {
-    if (pressed.KeyP || pressed.Escape) game.state = 'play';
-    if (pressed.KeyR) restart();
-    return;
-  }
-  if (game.state === 'board') {
-    handleBoardKeys();
-    if (pressed.Tab || pressed.Escape) game.state = 'play';
-    return;
-  }
-  if (game.state === 'end') {
-    if (pressed.KeyR || pressed.Enter) restart();
-    return;
-  }
-
-  // state === 'play'
-  if (pressed.KeyP) { game.state = 'pause'; return; }
-  if (pressed.Tab) { game.state = 'board'; return; }
-  if (pressed.KeyM) { game.chartBig = !game.chartBig; }
-  if (pressed.KeyR) { restart(); return; }
-
-  const input = moveInput();
-  updateShip(game.ship, input, DT, WORLD_W, WORLD_H);
-  if (game.ship.thrusting && game.tick % 12 === 0) sfx.thrust();
-  updateSurvey(game, DT);
-  updateHazards(game, DT);
-  const done = updateContracts(game);
-  if (done.length > 0) sfx.contract();
-
-  const end = checkEnd(game);
-  if (end.end) {
+  const outcome = checkWinLose(game.missions, game);
+  if (outcome === 'win') {
     game.state = 'end';
-    game.endState = { win: end.win, reason: end.reason };
-    game.log.add(end.reason, game.tick);
-    if (end.win) sfx.win();
-    else sfx.lose();
+    sfx(game.audio, 'win');
+  } else if (outcome === 'lose') {
+    game.state = 'over';
+    sfx(game.audio, 'hit');
   }
-}
-
-function handleMenuKeys() {
-  for (let i = 0; i < 6; i++) {
-    if (pressed['Digit' + (i + 1)] || pressed['Numpad' + (i + 1)]) game.menuClass = i;
-  }
-  if (pressed.Enter || pressed.Space || mouse.clicked) {
-    initAudio();
-    game = createGame(game.menuClass);
-    game.state = 'play';
-    game.log.add(`Launched in a ${SHIP_CLASSES[game.menuClass].name}. Good hunting, Charter.`, 0);
-  }
-}
-
-function handleBoardKeys() {
-  for (let i = 0; i < 9; i++) {
-    if (pressed['Digit' + (i + 1)]) {
-      if (acceptContract(game, i)) sfx.contract();
+  for (const e of events) {
+    if (e === 'adrift') {
+      logAdd(game.log, 'Fuel empty — adrift in the Reach.', 'WARN');
+      setHeadline(game, 'OUT OF FUEL', 'Drifting — the Charter ends here', '#ff5d5d');
     }
   }
-  if (mouse.clicked) {
-    // Click a contract row to accept it (two columns, 12 rows).
-    const mx = mouse.x;
-    const my = mouse.y;
-    for (let i = 0; i < game.contracts.length; i++) {
-      const col = i % 2;
-      const row = Math.floor(i / 2);
-      const x = 160 + col * 500;
-      const y = 108 + row * 26;
-      if (mx >= x - 10 && mx <= x + 480 && my >= y - 13 && my <= y + 13) {
-        if (acceptContract(game, i)) sfx.contract();
-        break;
-      }
-    }
-  }
+
+  // Camera follows the ship.
+  const tx = Math.max(0, Math.min(WORLD_W - VIEW_W, ship.x - VIEW_W / 2));
+  const ty = Math.max(0, Math.min(WORLD_H - VIEW_H, ship.y - VIEW_H / 2));
+  game.cam.x += (tx - game.cam.x) * 0.12;
+  game.cam.y += (ty - game.cam.y) * 0.12;
+
+  if (takePress(input, 'Tab')) game.state = 'board';
+  else if (takePress(input, 'KeyM')) game.state = 'chart';
+  else if (takePress(input, 'KeyP')) game.state = 'pause';
+  else if (takePress(input, 'KeyR')) restart(game);
 }
 
-function restart() {
-  const cls = game.menuClass;
-  game = createGame(cls);
+function restart(game) {
+  const fresh = createGame(game.canvas);
+  fresh.selectedClass = game.selectedClass;
+  fresh.ship = makeShip(SHIP_CLASSES[game.selectedClass], fresh.world.planets[0].x + 260, fresh.world.planets[0].y + 120);
+  Object.assign(game, fresh);
   game.state = 'play';
 }
 
-// --- Loop ----------------------------------------------------------------------
-let last = 0;
-let acc = 0;
-function frame(ts) {
-  requestAnimationFrame(frame);
-  if (!last) last = ts;
-  let elapsed = (ts - last) / 1000;
-  last = ts;
-  if (elapsed > 0.25) elapsed = 0.25; // tab-switch clamp: simulation only ever steps fixed DT
-  if (!game.frozen) {
-    acc += elapsed;
-    let steps = 0;
-    while (acc >= DT && steps < 5) {
-      tick();
-      // One-shot presses (P pause, TAB board, M chart, R restart) must be
-      // seen by exactly ONE tick. Consuming only after the whole frame let
-      // a slow frame's 2+ fixed steps toggle pause/board/chart twice from
-      // a single keypress (open then instantly close); and the trailing
-      // consume ate presses that landed on a frame with no tick at all.
-      // So consume right after the first tick of the frame, and only then.
-      if (steps === 0) consumePressed();
-      acc -= DT;
-      steps += 1;
-    }
-    if (steps === 5) acc = 0;
-  }
-  render(ctx, game);
-}
-requestAnimationFrame(frame);
+export function startGame(canvas) {
+  const ctx = canvas.getContext('2d');
+  const game = createGame(canvas);
+  window.__game = game;
 
-// Click anywhere on the title screen launches (handled in handleMenuKeys via mouse.clicked).
-canvas.addEventListener('click', () => initAudio());
+  const params = new URLSearchParams(window.location.search);
+  const shot = params.get('shot');
+  if (shot && applyShot(game, shot)) {
+    // Deterministic staged frame: settle 30 fixed ticks, render once, stop.
+    for (let i = 0; i < 30; i++) {
+      game.time += 1 / 60;
+      logTick(game.log, 1 / 60);
+    }
+    render(ctx, game);
+    window.__STARFALL_SHOT_DONE__ = true;
+    document.title = `STARFALL shot=${shot}`;
+    return game;
+  }
+
+  let last = 0;
+  let acc = 0;
+  const STEP = 1 / 60;
+  function frame(ts) {
+    requestAnimationFrame(frame);
+    if (!last) last = ts;
+    let dt = (ts - last) / 1000;
+    last = ts;
+    if (dt > 0.25) dt = 0.25;
+
+    if (game.state === 'menu') {
+      // Attract mode: slow drift over the sector.
+      game.time += dt;
+      const cx = WORLD_W / 2 + Math.cos(game.time * 0.05) * 900;
+      const cy = WORLD_H / 2 + Math.sin(game.time * 0.04) * 600;
+      game.cam.x = Math.max(0, Math.min(WORLD_W - VIEW_W, cx - VIEW_W / 2));
+      game.cam.y = Math.max(0, Math.min(WORLD_H - VIEW_H, cy - VIEW_H / 2));
+      logTick(game.log, dt);
+      if (takePress(game.input, 'Enter')) {
+        game.state = 'play';
+        setHeadline(game, 'THE STARS ARE THE MAP', 'Survey 12 worlds · Complete 8 contracts', '#ffc857');
+      }
+      for (let k = 1; k <= 6; k++) {
+        if (takePress(game.input, `Digit${k}`)) {
+          game.selectedClass = k - 1;
+          game.ship = makeShip(SHIP_CLASSES[k - 1], game.world.planets[0].x + 260, game.world.planets[0].y + 120);
+        }
+      }
+    } else if (game.state === 'play') {
+      acc += dt;
+      while (acc >= STEP) {
+        acc -= STEP;
+        game.time += STEP;
+        logTick(game.log, STEP);
+        if (game.headline && game.time > game.headline.until) game.headline = null;
+        tickPlay(game, STEP);
+        if (game.state !== 'play') break;
+      }
+    } else if (game.state === 'pause') {
+      if (takePress(game.input, 'KeyP') || takePress(game.input, 'Enter')) game.state = 'play';
+      else if (takePress(game.input, 'KeyR')) restart(game);
+    } else if (game.state === 'board') {
+      if (takePress(game.input, 'Tab') || takePress(game.input, 'KeyP')) game.state = 'play';
+      for (let k = 1; k <= 9; k++) {
+        if (takePress(game.input, `Digit${k}`)) acceptContract(game.missions, k);
+      }
+      if (takePress(game.input, 'Digit0')) acceptContract(game.missions, 10);
+    } else if (game.state === 'chart') {
+      if (takePress(game.input, 'KeyM') || takePress(game.input, 'Tab')) game.state = 'play';
+    } else if (game.state === 'end' || game.state === 'over') {
+      if (takePress(game.input, 'KeyR') || takePress(game.input, 'Enter')) restart(game);
+    }
+    render(ctx, game);
+  }
+  requestAnimationFrame(frame);
+  return game;
+}
